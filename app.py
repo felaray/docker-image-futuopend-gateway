@@ -6,13 +6,13 @@ import asyncio
 import base64
 import hmac
 import json
+import multiprocessing
 import os
 import re
 import socket
 import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -97,11 +97,10 @@ class RateLimiter:
 
 
 class Quotes:
-    """All OpenD calls run on one thread, so a hung call cannot pile up connections."""
+    """Asks OpenD through the SDK. Lives in the process that Worker starts."""
 
     def __init__(self):
         self.ctx = None
-        self.pool = ThreadPoolExecutor(max_workers=1)
 
     def _context(self):
         if self.ctx is None:
@@ -113,14 +112,6 @@ class Quotes:
             from futu import OpenQuoteContext
             self.ctx = OpenQuoteContext(host=OPEND_HOST, port=OPEND_PORT)
         return self.ctx
-
-    def _run(self, fn):
-        future = self.pool.submit(fn)
-        try:
-            return future.result(timeout=CALL_TIMEOUT)
-        except FutureTimeout:
-            future.cancel()  # drop it if still queued, so OpenD is not flooded on recovery
-            raise ApiError(504, "OpenD did not answer in time; check that it is logged in")
 
     @staticmethod
     def _rows(data, fields):
@@ -136,7 +127,7 @@ class Quotes:
             if ret != 0:
                 raise ApiError(502, str(data[0]))
             return to_json(data[0] if len(data) == 1 else data)
-        return self._run(call)
+        return call()
 
     def snapshot(self, codes):
         def call():
@@ -144,7 +135,7 @@ class Quotes:
             if ret != 0:
                 raise ApiError(502, str(data))
             return self._rows(data, QUOTE_FIELDS)
-        return self._run(call)
+        return call()
 
     def kline(self, code, ktype, start, end, count):
         """The first `count` bars from `start`, or the latest ones without it."""
@@ -168,7 +159,79 @@ class Quotes:
                 rows += self._rows(data, KLINE_FIELDS)
                 if key is None or not latest:
                     return rows[-count:] if latest else rows[:count]
-        return self._run(call)
+        return call()
+
+
+def serve_quotes(conn):
+    quotes = Quotes()
+    while True:
+        try:
+            name, args = conn.recv()
+        except EOFError:
+            return
+        try:
+            reply = 200, getattr(quotes, name)(*args)
+        except ApiError as e:
+            reply = e.status, str(e)
+        except Exception as e:
+            print("internal error:", type(e).__name__, e, flush=True)
+            reply = 500, "internal error"
+        conn.send(reply)
+
+
+class Worker:
+    """Runs Quotes in one process of its own. The SDK can hang for good, for example when
+    OpenD restarts, and only a process can be stopped then. The next call starts a new one."""
+
+    def __init__(self, target=serve_quotes):
+        self.target = target
+        self.lock = threading.Lock()
+        self.process = self.conn = None
+
+    def _start(self):
+        spawn = multiprocessing.get_context("spawn")
+        self.conn, theirs = spawn.Pipe()
+        self.process = spawn.Process(target=self.target, args=(theirs,), daemon=True)
+        self.process.start()
+        theirs.close()
+
+    def stop(self):
+        if self.process:
+            self.process.kill()
+            self.process.join()
+            self.conn.close()
+        self.process = self.conn = None
+
+    def _call(self, name, *args):
+        late = ApiError(504, "OpenD did not answer in time; check that it is logged in")
+        if not self.lock.acquire(timeout=CALL_TIMEOUT):
+            raise late
+        try:
+            if self.process is None or not self.process.is_alive():
+                self.stop()
+                self._start()
+            self.conn.send((name, args))
+            if not self.conn.poll(CALL_TIMEOUT):
+                raise late
+            status, body = self.conn.recv()
+        except (ApiError, EOFError, OSError) as e:
+            print("restarting the OpenD connection:", type(e).__name__, flush=True)
+            self.stop()
+            raise late
+        finally:
+            self.lock.release()
+        if status != 200:
+            raise ApiError(status, body)
+        return body
+
+    def forward(self, method, args):
+        return self._call("forward", method, args)
+
+    def snapshot(self, codes):
+        return self._call("snapshot", codes)
+
+    def kline(self, *args):
+        return self._call("kline", *args)
 
 
 def check_code(code):
@@ -295,7 +358,7 @@ async def run():
     keys = load_keys(os.environ.get("API_KEYS", ""))
     if keys:
         server = ThreadingHTTPServer((LISTEN_HOST, HTTP_PORT),
-                                     make_handler(keys, Quotes(), RateLimiter(RATE_LIMIT)))
+                                     make_handler(keys, Worker(), RateLimiter(RATE_LIMIT)))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         print(f"http on {HTTP_PORT}, clients: {', '.join(keys)}", flush=True)
     else:

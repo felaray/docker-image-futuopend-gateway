@@ -65,17 +65,38 @@ class ApiTest(unittest.TestCase):
         for raw in ("pc:short", KEY):
             with self.assertRaises(SystemExit): app.load_keys(raw)
 
-class TimeoutTest(unittest.TestCase):
-    def test_timed_out_calls_leave_the_queue(self):
-        q, gate, ran, old = app.Quotes(), threading.Event(), [], app.CALL_TIMEOUT
-        app.CALL_TIMEOUT = 0.1
-        try:
-            for fn in (gate.wait, lambda: ran.append(1)):
-                with self.assertRaises(app.ApiError) as e: q._run(fn)
-                self.assertEqual(e.exception.status, 504)
-        finally:
-            app.CALL_TIMEOUT = old; gate.set(); q.pool.shutdown()
-        self.assertEqual(ran, [])
+def fake_worker(conn):
+    """Stands in for serve_quotes: hangs, dies, refuses, or answers."""
+    while True:
+        name, args = conn.recv()
+        if args[0] == ["hang"]: threading.Event().wait()
+        if args[0] == ["die"]: return
+        conn.send((502, "refused") if args[0] == ["refuse"] else (200, args[0]))
+
+class WorkerTest(unittest.TestCase):
+    def setUp(self):
+        self.old, app.CALL_TIMEOUT = app.CALL_TIMEOUT, 5
+        self.w = app.Worker(fake_worker)
+    def tearDown(self):
+        app.CALL_TIMEOUT = self.old; self.w.stop()
+    def fails(self, what, status):
+        with self.assertRaises(app.ApiError) as e: self.w.snapshot([what])
+        self.assertEqual(e.exception.status, status)
+    def test_recovers_after_a_hang(self):
+        self.assertEqual(self.w.snapshot(["a"]), ["a"])
+        first, app.CALL_TIMEOUT = self.w.process, 0.3
+        self.fails("hang", 504)
+        app.CALL_TIMEOUT = 5
+        self.assertEqual(self.w.snapshot(["b"]), ["b"])
+        self.assertIsNot(self.w.process, first)
+    def test_recovers_after_the_process_dies(self):
+        self.fails("die", 504)
+        self.assertEqual(self.w.snapshot(["a"]), ["a"])
+    def test_a_refusal_keeps_the_process(self):
+        self.fails("refuse", 502)
+        first = self.w.process
+        self.assertEqual(self.w.snapshot(["a"]), ["a"])
+        self.assertIs(self.w.process, first)
 
 class KlineTest(unittest.TestCase):
     """OpenD stand-in with one bar a day, oldest first, 3 bars a page."""
@@ -89,8 +110,7 @@ class KlineTest(unittest.TestCase):
                 size = min(3, max_count)
                 return 0, days[at:at + size], at + size if at + size < len(days) else None
         q = app.Quotes(); q.ctx = Ctx(); q._rows = lambda data, fields: list(data)
-        try: return q.kline("US.AAPL", "K_DAY", *args)
-        finally: q.pool.shutdown()
+        return q.kline("US.AAPL", "K_DAY", *args)
     def test_without_start_gives_the_latest(self):
         self.assertEqual(self.ask(None, "2026-12-31", 2), ["2026-12-30", "2026-12-31"])
     def test_with_start_gives_the_first(self):

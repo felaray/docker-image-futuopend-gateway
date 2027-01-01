@@ -1,0 +1,49 @@
+name: futuopend
+
+services:
+  # Full access. Only the other containers here can reach port 11111.
+  opend:
+    image: ${OPEND_IMAGE:-felaray/futuopend:dev-latest}
+    restart: unless-stopped
+    environment:
+      FUTU_SUPERVISE_PROCESS: "yes"
+    ports:
+      - "8000:8000"      # login page, trusted network only
+    volumes:
+      - login:/data
+      - opend:/root/.com.futunn.FutuOpenD
+
+  # Forwards quotes and subscriptions, refuses everything else.
+  gateway:
+    build: .
+    image: futuopend-gateway
+    restart: unless-stopped
+    environment:
+      OPEND_HOST: opend
+      API_KEYS: ${API_KEYS:-}   # empty: no HTTP API, native protocol only
+    ports:
+      - "11111:11111"    # native protocol, trusted network only
+    read_only: true
+    tmpfs: ["/tmp:size=64m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    depends_on: [opend]
+
+  # HTTPS for cloud agents. Started with: docker compose --profile cloud up -d
+  cloudflared:
+    profiles: [cloud]
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: [gateway]
+
+volumes:
+  login:
+    name: futu-login
+  opend:
+    name: futu-opend

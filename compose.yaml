@@ -3,7 +3,7 @@ name: futuopend
 services:
   # Full access. Only the other containers here can reach port 11111.
   opend:
-    image: ${OPEND_IMAGE:-felaray/futuopend:dev-latest}
+    image: ${OPEND_IMAGE:-felaray/futuopend:latest}
     restart: unless-stopped
     environment:
       FUTU_SUPERVISE_PROCESS: "yes"

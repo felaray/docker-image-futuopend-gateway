@@ -41,14 +41,11 @@ print(ctx.get_market_snapshot(["HK.00700"]))
 
 ## HTTP API（給雲端 agent）
 
-1. 將 `.env.example` 複製成 `.env`，填入 `API_KEYS`。金鑰可在 PowerShell 產生：
-
-   ```powershell
-   $b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); -join ($b | ForEach-Object { $_.ToString('x2') })
-   ```
-
-2. 在 Cloudflare Zero Trust 建立 Tunnel，把 token 填入 `TUNNEL_TOKEN`，並將網址指向 `HTTP`、`gateway:8090`。
+1. 在 Cloudflare 後台的 **Networking → Tunnels** 建立 Tunnel，複製它顯示的安裝指令（token 在裡面，不用執行）。再到該 Tunnel 的 **Routes → Add route → Published application**，選好網址，Service URL 填 `http://gateway:8090`。
+2. 執行 `bash setup-cloud.sh`，貼上整段安裝指令或 token。腳本會產生兩把金鑰（`cloud`、`pc`），連同 token 寫入 `.env`。
 3. 執行 `docker compose --profile cloud up -d`。
+
+要撤銷或新增金鑰，直接編輯 `.env` 的 `API_KEYS`（`名稱:金鑰`，用逗號分隔，每把至少 32 個字元），再重跑第 3 步。
 
 每個請求都要帶 `Authorization: Bearer <金鑰>`。
 
